@@ -1,0 +1,29 @@
+# Python
+watermark_env/
+venv/
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# macOS
+.DS_Store
+
+# Video data (input/output/test)
+input/
+cleaned/
+*.mp4
+
+# Test/debug screenshots — เก็บแค่ logo template
+*.png
+!logo.png
+!logo2.png
+!vseries-watermark/logo.png
+
+# State / runtime artifacts
+*.db
+*.log
+scan_results.json
+
+# Production config (มี secrets)
+vseries-watermark/config.yml

@@ -1,0 +1,34 @@
+# vseries-watermark — config template
+# คัดลอกเป็น config.yml แล้วใส่ token จริง — อย่า commit config.yml ขึ้น git
+
+# paths
+watch_path:  /storage/vseries
+backup_path: /storage/_vseries_backup
+logo_path:   /opt/vseries-watermark/logo.png
+state_db:    /var/lib/vseries-watermark/state.db
+lock_path:   /run/vseries-watermark.lock
+
+# scan
+poll_interval: 3600          # 1 ชม.
+skip_folder_prefix: "_"      # ข้ามโฟลเดอร์ที่ขึ้นด้วย _ เช่น _vseries_backup
+
+# detection
+threshold: 0.55              # ขั้นต่ำของ score ที่ถือว่ามี logo
+ref_height: 1280             # height ของวิดีโอที่ใช้สร้าง logo.png + วัด fixed_text_boxes
+fixed_text_boxes:            # ตำแหน่ง text watermark (อ้างอิงที่ ref_height)
+  - [250, 1100, 230, 120]
+
+# render
+pad: 12                      # ขยายขอบรอบกล่อง delogo (px)
+ffmpeg_timeout: 1800         # 30 นาที/ไฟล์
+max_retries: 1               # retry 1 ครั้งถ้า failed
+
+# telegram alert
+telegram:
+  enabled: true
+  token: "REPLACE_WITH_YOUR_BOT_TOKEN"
+  chat_id: "REPLACE_WITH_YOUR_CHAT_ID"
+  notify_on:
+    success: true    # ส่งทุกครั้งที่แปลงเสร็จ พร้อมภาพ before/after
+    failed: true     # ส่งเมื่อแปลงล้มเหลว
+    skip: false      # ไม่ส่งเมื่อ skip (กัน spam — มีไฟล์ no_logo เยอะ)

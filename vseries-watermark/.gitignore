@@ -1,0 +1,7 @@
+config.yml
+state.db
+*.pyc
+__pycache__/
+venv/
+.venv/
+*.log

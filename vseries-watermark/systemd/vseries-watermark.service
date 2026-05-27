@@ -1,0 +1,24 @@
+[Unit]
+Description=vseries watermark remover (auto)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/vseries-watermark
+ExecStart=/opt/vseries-watermark/venv/bin/python3 /opt/vseries-watermark/watcher.py --config /etc/vseries-watermark/config.yml
+Restart=on-failure
+RestartSec=30s
+TimeoutStopSec=300
+
+# ลด priority ให้ ffmpeg ไม่กิน CPU/disk จนเครื่องหน่วง
+Nice=10
+IOSchedulingClass=idle
+
+# log → journalctl -u vseries-watermark -f
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
