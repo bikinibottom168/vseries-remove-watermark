@@ -13,7 +13,8 @@ STATE_DIR=/var/lib/vseries-watermark
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 echo "==> [1/6] ติดตั้ง system packages (apt)"
-apt-get update -y
+# apt-get update อาจ fail บาง repo (เช่น Plesk 404) — ไม่เป็นไร install ยังใช้ cache เดิมได้
+apt-get update -y || echo "⚠️  apt update มี error บาง repo — ดำเนินการต่อด้วย cache เดิม"
 apt-get install -y --no-install-recommends \
     ffmpeg \
     python3 \
