@@ -20,8 +20,10 @@ import signal
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -104,28 +106,38 @@ CREATE INDEX IF NOT EXISTS idx_status ON files(status);
 """
 
 
+# ใช้ร่วมกันได้หลาย thread — serialize ทุก write/read ผ่าน lock เดียว
+DB_LOCK = threading.Lock()
+
+
 def open_state(path):
-    db = sqlite3.connect(path, timeout=30)
+    # check_same_thread=False เพราะ worker หลาย thread แชร์ connection เดียว
+    # (การเข้าถึงทุกครั้งถูกครอบด้วย DB_LOCK แล้ว)
+    db = sqlite3.connect(path, timeout=30, check_same_thread=False)
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA busy_timeout=30000")
     db.executescript(SCHEMA)
     db.row_factory = sqlite3.Row
     return db
 
 
 def state_get(db, path):
-    row = db.execute("SELECT * FROM files WHERE path=?", (path,)).fetchone()
-    return dict(row) if row else None
+    with DB_LOCK:
+        row = db.execute("SELECT * FROM files WHERE path=?", (path,)).fetchone()
+        return dict(row) if row else None
 
 
 def state_upsert(db, **kv):
     cols = ",".join(kv.keys())
     placeholders = ",".join("?" * len(kv))
     updates = ",".join(f"{k}=excluded.{k}" for k in kv.keys() if k != "path")
-    db.execute(
-        f"INSERT INTO files({cols}) VALUES({placeholders}) "
-        f"ON CONFLICT(path) DO UPDATE SET {updates}",
-        tuple(kv.values()),
-    )
-    db.commit()
+    with DB_LOCK:
+        db.execute(
+            f"INSERT INTO files({cols}) VALUES({placeholders}) "
+            f"ON CONFLICT(path) DO UPDATE SET {updates}",
+            tuple(kv.values()),
+        )
+        db.commit()
 
 
 # ---------- Telegram ----------
@@ -188,6 +200,40 @@ def disk_free_bytes(path):
     return s.f_bavail * s.f_frsize
 
 
+class DiskGuard:
+    """จองพื้นที่ดิสก์แบบ thread-safe เมื่อรันหลายงานพร้อมกัน
+    กันกรณีหลาย ffmpeg เขียน temp/backup รวมกันจนดิสก์เต็ม"""
+
+    def __init__(self, watch_path: Path, backup_path: Path):
+        self.watch_path = watch_path
+        self.backup_path = backup_path
+        self._lock = threading.Lock()
+        self._reserved_work = 0    # temp + output ใน watch_path
+        self._reserved_backup = 0  # สำเนาใน backup_path
+
+    def try_reserve(self, size: int) -> bool:
+        """พยายามจอง work=size*2.5, backup=size*1.2 — คืน True ถ้าจองได้"""
+        need_work = int(size * 2.5)
+        need_backup = int(size * 1.2)
+        with self._lock:
+            free = disk_free_bytes(self.watch_path)
+            free_backup = disk_free_bytes(self.backup_path)
+            if (free - self._reserved_work) < need_work:
+                return False
+            if (free_backup - self._reserved_backup) < need_backup:
+                return False
+            self._reserved_work += need_work
+            self._reserved_backup += need_backup
+            return True
+
+    def release(self, size: int):
+        need_work = int(size * 2.5)
+        need_backup = int(size * 1.2)
+        with self._lock:
+            self._reserved_work = max(0, self._reserved_work - need_work)
+            self._reserved_backup = max(0, self._reserved_backup - need_backup)
+
+
 def atomic_move(src: Path, dst: Path):
     """rename src → dst โดยให้อยู่ filesystem เดียวกัน (atomic)"""
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -207,7 +253,8 @@ def safe_copy(src: Path, dst: Path):
 
 
 # ---------- main processing ----------
-def process_one(path: Path, cfg: dict, db, telegram: Telegram) -> str:
+def process_one(path: Path, cfg: dict, db, telegram: Telegram,
+                disk_guard: "DiskGuard | None" = None) -> str:
     """รับ path ของไฟล์ที่ต้อง process — คืน status: done|no_logo|failed|skipped"""
     logo_path = Path(cfg["logo_path"])
     watch_path = Path(cfg["watch_path"])
@@ -218,13 +265,26 @@ def process_one(path: Path, cfg: dict, db, telegram: Telegram) -> str:
     pad = int(cfg.get("pad", 12))
     ffmpeg_timeout = int(cfg.get("ffmpeg_timeout", 1800))
     max_retries = int(cfg.get("max_retries", 1))
+    preset = str(cfg.get("ffmpeg_preset", "faster"))
+    crf = int(cfg.get("crf", 18))
+    ffmpeg_threads = int(cfg.get("ffmpeg_threads", 0))
 
     rel = path.relative_to(watch_path)
     backup_target = backup_path / rel
 
-    # disk space check
+    # disk space check / reserve (thread-safe เมื่อรันขนาน)
     try:
         size = path.stat().st_size
+    except OSError as e:
+        log.warning("stat ไม่ได้ ข้าม %s: %s", rel, e)
+        return "skipped"
+    reserved = False
+    if disk_guard is not None:
+        if not disk_guard.try_reserve(size):
+            log.warning("disk ไม่พอ (รวมงานที่รันพร้อมกัน) — skip %s", rel)
+            return "skipped"
+        reserved = True
+    else:
         free = disk_free_bytes(watch_path)
         free_backup = disk_free_bytes(backup_path)
         needed = size * 2.5  # working temp + new output
@@ -232,9 +292,23 @@ def process_one(path: Path, cfg: dict, db, telegram: Telegram) -> str:
             log.warning("disk เต็ม (free=%.1fGB needed=%.1fGB) — skip %s",
                         free/1e9, needed/1e9, rel)
             return "skipped"
-    except Exception as e:
-        log.warning("ตรวจ disk space ไม่ได้: %s", e)
 
+    try:
+        return _process_one_locked(
+            path, rel, size, cfg, db, telegram,
+            logo_path, backup_target,
+            threshold, ref_height, text_boxes_ref, pad,
+            ffmpeg_timeout, max_retries, preset, crf, ffmpeg_threads,
+        )
+    finally:
+        if reserved and disk_guard is not None:
+            disk_guard.release(size)
+
+
+def _process_one_locked(path, rel, size, cfg, db, telegram,
+                        logo_path, backup_target,
+                        threshold, ref_height, text_boxes_ref, pad,
+                        ffmpeg_timeout, max_retries, preset, crf, ffmpeg_threads):
     state_upsert(db, path=str(path),
                  mtime=path.stat().st_mtime, size=size,
                  status="processing",
@@ -271,6 +345,9 @@ def process_one(path: Path, cfg: dict, db, telegram: Telegram) -> str:
                 threshold=threshold,
                 pad=pad,
                 ffmpeg_timeout=ffmpeg_timeout,
+                preset=preset,
+                crf=crf,
+                ffmpeg_threads=ffmpeg_threads,
             )
             if result.status == "no_logo":
                 tmp_out.unlink(missing_ok=True)
@@ -360,10 +437,9 @@ def scan_and_process(cfg, db, telegram):
 
     log.info("สแกนพบ .mp4 ทั้งหมด %d ไฟล์", len(targets))
 
+    # คัดเฉพาะไฟล์ที่ต้อง process จริง (ขั้นนี้เบา ทำ sequential ได้)
+    todo = []
     for path in targets:
-        if SHUTDOWN:
-            log.info("shutdown signal — หยุดสแกน")
-            break
         try:
             mtime = path.stat().st_mtime
         except OSError:
@@ -377,9 +453,35 @@ def scan_and_process(cfg, db, telegram):
                      row["attempts"], path.relative_to(watch_path))
             counts["skipped"] += 1
             continue
-        # process
-        status = process_one(path, cfg, db, telegram)
-        counts[status] = counts.get(status, 0) + 1
+        todo.append(path)
+
+    if not todo:
+        return counts
+
+    max_workers = max(1, int(cfg.get("max_workers", 1)))
+    disk_guard = DiskGuard(watch_path, Path(cfg["backup_path"]))
+    log.info("เริ่มแปลง %d ไฟล์ พร้อมกัน %d งาน (ffmpeg_threads=%s preset=%s)",
+             len(todo), max_workers,
+             cfg.get("ffmpeg_threads", 0), cfg.get("ffmpeg_preset", "faster"))
+
+    counts_lock = threading.Lock()
+
+    def _work(path):
+        if SHUTDOWN:
+            return "skipped"
+        try:
+            return process_one(path, cfg, db, telegram, disk_guard)
+        except Exception as e:
+            log.exception("process_one error %s: %s", path, e)
+            return "failed"
+
+    with ThreadPoolExecutor(max_workers=max_workers) as ex:
+        futures = {ex.submit(_work, p): p for p in todo}
+        for fut in as_completed(futures):
+            status = fut.result()
+            with counts_lock:
+                counts[status] = counts.get(status, 0) + 1
+
     return counts
 
 
@@ -404,6 +506,9 @@ def main():
     log.info("  backup_path = %s", cfg["backup_path"])
     log.info("  threshold   = %s", cfg.get("threshold", 0.55))
     log.info("  poll        = %ss", cfg.get("poll_interval", 3600))
+    log.info("  max_workers = %s (ffmpeg_threads=%s, preset=%s, crf=%s)",
+             cfg.get("max_workers", 1), cfg.get("ffmpeg_threads", 0),
+             cfg.get("ffmpeg_preset", "faster"), cfg.get("crf", 18))
 
     state_db_path = cfg.get("state_db", "/var/lib/vseries-watermark/state.db")
     Path(state_db_path).parent.mkdir(parents=True, exist_ok=True)

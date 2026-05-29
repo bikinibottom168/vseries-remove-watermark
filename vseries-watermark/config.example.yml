@@ -23,6 +23,14 @@ pad: 12                      # ขยายขอบรอบกล่อง del
 ffmpeg_timeout: 1800         # 30 นาที/ไฟล์
 max_retries: 1               # retry 1 ครั้งถ้า failed
 
+# performance — เร่งความเร็วบนเครื่อง CPU หลายคอร์
+# กฎคร่าวๆ: max_workers × ffmpeg_threads ≈ จำนวนคอร์ (logical CPU)
+# เช่น เครื่อง 88 คอร์ → 11 งาน × 8 เธรด ≈ 88
+max_workers: 11              # จำนวนไฟล์ที่แปลงพร้อมกัน (1 = ทีละไฟล์แบบเดิม)
+ffmpeg_threads: 8            # เธรดต่อ ffmpeg 1 ตัว (0 = ปล่อยให้กินทั้งเครื่อง — ใช้เมื่อ max_workers=1)
+ffmpeg_preset: faster        # x264 preset — faster=เร็วกว่า medium ~2-3 เท่า ภาพเท่าเดิม ไฟล์ใหญ่ขึ้นนิด
+crf: 18                      # คุณภาพ (น้อย=ดี) — คง 18 ไว้เพื่อคุณภาพเท่าเดิม
+
 # telegram alert
 telegram:
   enabled: true

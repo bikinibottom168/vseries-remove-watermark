@@ -135,7 +135,12 @@ def _build_delogo_filter(boxes, pad, frame_size):
 
 def run_ffmpeg_delogo(video_in: Path, video_out: Path,
                      boxes, frame_size, pad: int = 12,
-                     timeout: int = 1800):
+                     timeout: int = 1800,
+                     preset: str = "faster",
+                     crf: int = 18,
+                     threads: int = 0):
+    """threads=0 = ปล่อยให้ x264 เลือกเอง (กินทั้งเครื่อง);
+    เมื่อรันหลายไฟล์พร้อมกันควรจำกัด เช่น threads=8"""
     vf = _build_delogo_filter(boxes, pad, frame_size)
     cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
@@ -143,7 +148,8 @@ def run_ffmpeg_delogo(video_in: Path, video_out: Path,
         "-filter_complex", vf,
         "-map", "[out]",
         "-map", "0:a?",
-        "-c:v", "libx264", "-crf", "18", "-preset", "medium",
+        "-c:v", "libx264", "-crf", str(crf), "-preset", preset,
+        "-threads", str(threads),
         "-c:a", "copy",
         "-movflags", "+faststart",
         str(video_out),
@@ -178,6 +184,9 @@ def process_video(
     extra_scales: tuple[float, ...] = (1.0,),
     pad: int = 12,
     ffmpeg_timeout: int = 1800,
+    preset: str = "faster",
+    crf: int = 18,
+    ffmpeg_threads: int = 0,
 ) -> ProcessResult:
     """หา logo + เรนเดอร์ลบทั้ง logo และ text_boxes (ที่ scale ตาม resolution)
     ถ้าไม่พบ logo → คืน status=no_logo โดยไม่แตะไฟล์ output
@@ -224,7 +233,8 @@ def process_video(
 
     try:
         run_ffmpeg_delogo(video_path, output_path, boxes, (fw, fh),
-                          pad=pad, timeout=ffmpeg_timeout)
+                          pad=pad, timeout=ffmpeg_timeout,
+                          preset=preset, crf=crf, threads=ffmpeg_threads)
     except subprocess.TimeoutExpired:
         return ProcessResult(status="failed", error="ffmpeg timeout",
                              score=score, box=box, text_boxes=scaled_text,
@@ -254,6 +264,11 @@ def main():
                     help="ตำแหน่ง text watermark x,y,w,h (อ้างอิงที่ ref-height)")
     ap.add_argument("--pad", type=int, default=12)
     ap.add_argument("--frames", type=int, default=60)
+    ap.add_argument("--preset", default="faster",
+                    help="x264 preset (ultrafast..veryslow). faster=เร็วขึ้น ภาพเท่าเดิม ไฟล์ใหญ่ขึ้นนิด")
+    ap.add_argument("--crf", type=int, default=18, help="x264 CRF (คุณภาพ — น้อย=ดี)")
+    ap.add_argument("--threads", type=int, default=0,
+                    help="จำนวนเธรด ffmpeg (0=ทั้งเครื่อง; จำกัดเมื่อรันหลายไฟล์พร้อมกัน)")
     args = ap.parse_args()
 
     text_boxes = []
@@ -268,6 +283,9 @@ def main():
         threshold=args.threshold,
         sample_frames=args.frames,
         pad=args.pad,
+        preset=args.preset,
+        crf=args.crf,
+        ffmpeg_threads=args.threads,
     )
     print(result.to_dict())
     return 0 if result.status in ("done", "no_logo") else 1
